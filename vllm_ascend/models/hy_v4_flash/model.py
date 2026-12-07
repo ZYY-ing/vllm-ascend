@@ -90,12 +90,14 @@ def validate_runtime(vllm_config: VllmConfig) -> None:
         description = getattr(vllm_config.quant_config, "quant_description", {})
         if (
             not is_950()
-            or description.get("model_quant_type") != "W4A8_MXFP"
+            or description.get("model_quant_type") not in ("W4A8_MXFP", "W4A4_MXFP4")
             or description.get("group_size", 32) != 32
         ):
-            raise ValueError("HYV4 Flash ModelSlim requires W4A8_MXFP with group size 32 on Ascend 950")
+            raise ValueError("HYV4 Flash ModelSlim requires W4A8_MXFP or W4A4_MXFP4 with group size 32 on Ascend 950")
     elif model.quantization is not None:
-        raise ValueError("HYV4 Flash Ascend accepts BF16, block-wise FP8, or ModelSlim W4A8_MXFP checkpoints")
+        raise ValueError(
+            "HYV4 Flash Ascend accepts BF16, block-wise FP8, or ModelSlim W4A8_MXFP/W4A4_MXFP4 checkpoints"
+        )
     if get_ascend_config().enable_fused_mc2:
         raise ValueError("HYV4 Flash Ascend requires fused MC2 disabled")
     spec = vllm_config.speculative_config
