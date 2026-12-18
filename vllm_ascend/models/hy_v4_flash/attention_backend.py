@@ -24,6 +24,7 @@ from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 from vllm_ascend.logger import init_logger_ascend
+from vllm_ascend.ops.hy4_keypool import pool_key_indices, supports_prefill_pki
 from vllm_ascend.ops.triton.hy_v4_flash import attention_ops as triton_ops
 from vllm_ascend.ops.triton.hy_v4_flash.attention_geometry import (
     BATCH_VERIFY_MAX_QUERIES,
@@ -771,8 +772,40 @@ def _attend_eager(
                         cached_groups = groups
                     q_index, w_index = index_query[lo:hi], index_weight[lo:hi]
                     c8_rows = min(compressed_indexer.C8_BATCH_ROWS, (loop_stop - lo) // chunk * chunk)
+                    pki_rows = min(compressed_indexer.C8_BATCH_ROWS, loop_stop - lo)
+                    pki_end = lo + pki_rows
+                    pki_visible = seq_len - (stop - pki_end)
                     if lo < li_c8_end:
                         selected = cast(torch.Tensor, li_c8_selected)[lo - li_c8_start : hi - li_c8_start]
+                    elif use_c8_indexer and supports_prefill_pki(
+                        q_index,
+                        pki_rows,
+                        pki_visible,
+                        pool.shape[0],
+                        tp_shard=layer.shard_prefill_li,
+                        ratio=layer.indexer.ratio,
+                        budget=layer.indexer.budget,
+                    ):
+                        if li_c8_pool is None:
+                            li_c8_pool = compressed_indexer.pack_c8_li_rows(pool.to(torch.bfloat16).contiguous())
+                        # PKI accepts the span's entire query count, including the final partial tile.
+                        # Its metadata uses the true right edge of that span.
+                        if pki_rows % QUERY_CHUNK:
+                            logger.info_once("HY4 Prefill PKI handles an unaligned query span (rows=%d).", pki_rows)
+                        selected = pool_key_indices(
+                            compressed_indexer.pack_c8_li_rows(index_query[lo:pki_end].to(torch.bfloat16)),
+                            index_weight[lo:pki_end],
+                            li_c8_pool,
+                            pki_visible,
+                            layer.indexer.ratio,
+                            (layer.indexer.budget + 1) * layer.indexer.ratio,
+                        )
+                        if use_cann_sparse:
+                            cast(_SparsePrefillAttention, sparse_prefill).rows.append(selected)
+                            processed_until = pki_end
+                            continue
+                        li_c8_selected, li_c8_start, li_c8_end = selected, lo, pki_end
+                        selected = selected[: hi - lo]
                     elif (
                         use_c8_indexer
                         and hi - lo == QUERY_CHUNK

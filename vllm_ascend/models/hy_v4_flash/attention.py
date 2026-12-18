@@ -388,12 +388,19 @@ class FlashIndexPool(nn.Module):
             and self.key_norm.weight.is_contiguous()
             and 128 <= groups <= 1024
         ):
-            raw_fp32 = raw.float()
-            values = F.linear(raw_fp32, value_weight)
-            probabilities = (F.linear(raw_fp32, gate_weight) + self.intra_group_ape).softmax(dim=1)
-            if values.is_contiguous() and probabilities.is_contiguous():
-                pooled, inverse_norm = pool_norm_ops.pool_with_inverse_norm(values, probabilities, self.eps)
+            from vllm_ascend.ops.hy4_keypool import keypool_enabled, pool_complete_groups
+
+            if keypool_enabled() and is_950():
+                pooled = pool_complete_groups(raw, value_weight, gate_weight, self.intra_group_ape)
+                inverse_norm = pool_norm_ops.token_key_norm_inverse(pooled, self.eps)
                 normalization = (self.key_norm.weight, inverse_norm)
+            else:
+                raw_fp32 = raw.float()
+                values = F.linear(raw_fp32, value_weight)
+                probabilities = (F.linear(raw_fp32, gate_weight) + self.intra_group_ape).softmax(dim=1)
+                if values.is_contiguous() and probabilities.is_contiguous():
+                    pooled, inverse_norm = pool_norm_ops.pool_with_inverse_norm(values, probabilities, self.eps)
+                    normalization = (self.key_norm.weight, inverse_norm)
         if not decode_pool and normalization is None:
             # Both projections consume the same FP32 input. Materialize it once in prefill.
             pooled = pool_norm_ops.pooled_keys(
