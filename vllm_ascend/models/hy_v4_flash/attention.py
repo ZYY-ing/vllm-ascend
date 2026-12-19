@@ -1406,7 +1406,7 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
                 write_packed(self, meta, kv)
         return keys
 
-    def attend_paged_c8(self, query, cache, table, block_size, selected, seq_lens):
+    def attend_paged_c8(self, query, cache, table, block_size, selected, seq_lens, *, pki_logical=None):
         """Read 656-byte records directly from IndexPool pages or defer to compact attention."""
         if not (
             self.use_pd_decode and self.native_decode_attention and self.use_fp8_cache and self.indexer is not None
@@ -1441,12 +1441,18 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
             and query.device == cache.device == table.device == selected.device == sink.device
         ):
             return None
-        # select_pages already encoded causal visibility and padding in the IDs. Passing
+        if pki_logical is not None:
+            from vllm_ascend.ops.triton.hy_v4_flash.c8_sparse_attention import paged_c8_indices
+
+            selected = paged_c8_indices(selected, pki_logical, self.topk_snapshot)
+        else:
+            selected = selected.long()
+        # The IDs already encode causal visibility and padding. Passing
         # sequence lengths as compact lengths would incorrectly discard live slots after holes.
         context = torch.ops._C_ascend.npu_hy4_kv_quant_sparse_flash_attention(
             query.reshape(batch, slots, 32, 576),
             cache.view(-1, block_size, 1, 1000),
-            selected.long().unsqueeze(2),
+            selected.unsqueeze(2),
             sink,
             self.scale,
             None,

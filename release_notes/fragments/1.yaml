@@ -5,3 +5,6 @@ entries:
       HY4 Flash on Ascend 950 can also use FlashInfer Ascend for supported
       Decode batches with VLLM_ASCEND_HY4_KEYPOOL=1 and VLLM_ASCEND_HY4_PKI=1.
       Both switches remain independent and off by default.
+      Eligible sparse Decode batches read paged C8 KV directly in HY4 QSFA
+      with either indexer. Rebuild the Ascend extension and custom operators
+      together to enable the new block table argument.

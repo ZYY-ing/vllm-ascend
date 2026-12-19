@@ -981,15 +981,23 @@ def _can_use_single_query_compact_c8(layer, query):
     )
 
 
-def _compact_c8_context(layer, query, cache, table, block_size, selected, prepared_metadata=None, seq_lens=None):
+def _compact_c8_context(
+    layer, query, cache, table, block_size, selected, prepared_metadata=None, seq_lens=None, *, pki_logical=None
+):
     from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import attend_compact_c8
 
     batch, queries, width = selected.shape
     attend_paged = getattr(layer, "attend_paged_c8", None)
     if seq_lens is not None and attend_paged is not None:
-        context = attend_paged(query, cache, table, block_size, selected, seq_lens)
+        context = attend_paged(query, cache, table, block_size, selected, seq_lens, pki_logical=pki_logical)
         if context is not None:
             return context
+    if pki_logical is not None:
+        from vllm_ascend.ops.triton.hy_v4_flash.c8_sparse_attention import compact_c8_metadata
+
+        prepared_metadata = compact_c8_metadata(
+            selected.flatten(0, 1), preserve_gaps=True, logical=pki_logical.view(-1), snapshot=layer.topk_snapshot
+        )
     contexts = []
     for requests in _request_tiles(batch):
         size = requests.stop - requests.start
@@ -1445,23 +1453,21 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
             per_request.append(select_request(request, start, stop, table, visible))
         batched_selected = torch.stack(per_request)
     if batch_sparse:
-        logger.info_once("HYV4 Flash gathers sparse Decode C8 cache rows for the whole rank with CANN.")
         selected = cast(torch.Tensor, batched_selected)
-        prepared = None
-        if use_pki:
-            from vllm_ascend.ops.triton.hy_v4_flash.c8_sparse_attention import compact_c8_metadata
-
-            prepared = compact_c8_metadata(
-                selected.flatten(0, 1), preserve_gaps=True, logical=logical.view(-1), snapshot=snapshot
-            )
-        elif snapshot is not None:
+        if not use_pki and snapshot is not None:
             snapshot[:num_tokens, : selected.shape[-1]].copy_(selected.flatten(0, 1))
         context = _compact_c8_context(
-            layer, query, cache, meta.block_table[:batch_size], block_size, selected, prepared, seq_lens=seq_lens
+            layer,
+            query,
+            cache,
+            meta.block_table[:batch_size],
+            block_size,
+            selected,
+            seq_lens=seq_lens,
+            pki_logical=logical if use_pki else None,
         )
         value = _head_bmm(context, wv)
         out[:num_tokens].copy_(value.reshape_as(out[:num_tokens]))
-        logger.info_once("HYV4 Flash uses batched compact CANN C8 attention for sparse Decode.")
         return
     for request in range(seq_lens.shape[0]):
         start = request * num_queries

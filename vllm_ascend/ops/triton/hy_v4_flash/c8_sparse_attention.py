@@ -77,14 +77,19 @@ def _prepare_c8_candidates(
         value = tl.load(source + row * ROW_STRIDE + lane * COLUMN_STRIDE, lane < WIDTH, -1)
         if logical is not None:
             # PKI returns unordered pools. Restore the baseline token order and
-            # padding in its fresh INT32 buffer before both Gather and DFly.
+            # padding while writing either compact IDs or paged QSFA's INT64 IDs.
             position = tl.load(logical + row)
             ordered = _sort(tl.where(value >= 0, value.to(tl.float32), float("inf")), descending=False)
             sparse = tl.where(ordered < float("inf"), ordered, -1).to(tl.int32)
             value = tl.where(position < WIDTH, tl.where(lane <= position, lane, -1), sparse)
-            tl.store(source + row * ROW_STRIDE + lane * COLUMN_STRIDE, value, lane < WIDTH)
+            if packed is not None:
+                tl.store(packed + row * WIDTH + lane, value, lane < WIDTH)
+            else:
+                tl.store(source + row * ROW_STRIDE + lane * COLUMN_STRIDE, value, lane < WIDTH)
             if snapshot is not None:
                 tl.store(snapshot + row * SNAPSHOT_STRIDE + lane, value, lane < WIDTH)
+            if lengths is None:
+                return
         live = value >= 0
         if COMPACT:
             live &= lane < WIDTH
@@ -113,18 +118,42 @@ def _empty_c8_metadata(rows, width, device):
     return lengths, torch.empty_like(lengths), torch.empty((rows, 1, 1, width), dtype=torch.int32, device=device)
 
 
+def paged_c8_indices(selected, logical, snapshot):
+    """Write ordered PKI IDs directly to QSFA's INT64 input, sharing DFly storage when possible."""
+    flat = selected.flatten(0, 1)
+    rows, width = flat.shape
+    if (
+        snapshot is not None
+        and snapshot.dtype == torch.int64
+        and snapshot.shape[0] >= rows
+        and snapshot.shape[1] == width
+        and snapshot.is_contiguous()
+    ):
+        indices = snapshot[:rows]
+        snapshot = None
+    else:
+        indices = torch.empty((rows, width), dtype=torch.int64, device=selected.device)
+    _prepare_c8_rows(flat, logical.view(-1), snapshot, indices, (None, None, None), False)
+    return indices.view_as(selected)
+
+
 def compact_c8_metadata(selected, *, preserve_gaps=False, logical=None, snapshot=None):
     """Prepare CANN metadata. With logical positions, normalize fresh PKI IDs in place."""
+    metadata = _empty_c8_metadata(*selected.shape, selected.device)
+    _prepare_c8_rows(selected, logical, snapshot, None, metadata, preserve_gaps)
+    return metadata
+
+
+def _prepare_c8_rows(selected, logical, snapshot, packed, metadata, preserve_gaps):
     rows, width = selected.shape
     if logical is not None:
         assert width == 2048 and logical.shape == (rows,) and logical.is_contiguous()
         assert snapshot is None or (
             snapshot.shape[0] >= rows and snapshot.shape[1] >= width and snapshot.stride(1) == 1
         )
-    metadata = _empty_c8_metadata(rows, width, selected.device)
     _prepare_c8_candidates[(rows,)](
         selected,
-        None,
+        packed,
         None,
         *metadata,
         width,
@@ -139,7 +168,6 @@ def compact_c8_metadata(selected, *, preserve_gaps=False, logical=None, snapshot
         SNAPSHOT_STRIDE=0 if snapshot is None else snapshot.stride(0),
         num_warps=4,
     )
-    return metadata
 
 
 def window_c8_selection(logical, window):
