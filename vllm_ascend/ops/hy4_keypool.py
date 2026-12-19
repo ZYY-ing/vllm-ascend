@@ -158,6 +158,12 @@ def prepare_decode_pki(visible, table, page_groups, max_groups, limit, num_heads
     offsets = torch.arange(queries - 1, -1, -1, device=visible.device)
     right = (visible + offsets).masked_fill(visible < 0, 0).amax(dim=1) + 1
     length = right.clamp_min(queries).to(torch.int32)
+    # The PR78 six-row sharded kernel cannot mix empty padded requests
+    # with long-context requests. Give inactive rows the longest active shape
+    # and a valid dummy page; select_decode_pki masks every output of those rows.
+    inactive = (visible < 0).all(dim=1)
+    length = torch.where(inactive, length.amax(), length)
+    table = table.masked_fill(inactive[:, None], 0)
     lengths = (length // ratio).contiguous()
     tails = (length % ratio).contiguous()
     plan = pool_key_indexer_metadata(num_heads, (budget + 1) * ratio, ratio, tails,
