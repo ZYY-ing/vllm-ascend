@@ -93,6 +93,13 @@ class MooncakeBaseConnector(KVConnectorBase_V1, SupportsHMA):
         self.connector_scheduler: MooncakeBaseConnectorScheduler | None = None
         self.connector_worker: MooncakeBaseConnectorWorker | None = None
         self._local_decode_benchmark = self.kv_transfer_config.get_from_extra_config("local_decode_benchmark", False)
+        self._hy4_pki_limit = self.kv_transfer_config.get_from_extra_config("hy4_pki_decode_context_limit", None)
+        if self._hy4_pki_limit is not None and (
+            self._local_decode_benchmark is not True or self.kv_transfer_config.kv_role != "kv_consumer"
+            or type(self._hy4_pki_limit) is not int or not 1 <= self._hy4_pki_limit <= 262144
+        ):
+            raise ValueError("HY4 PKI Decode context limit requires dedicated virtual Decode and 1..262144 tokens")
+        self._spec_guard = (getattr(vllm_config.speculative_config, "num_speculative_tokens", 0) or 0) + 1
         if not isinstance(self._local_decode_benchmark, bool):
             raise ValueError("Mooncake local_decode_benchmark must be a boolean")
         if self._local_decode_benchmark:
@@ -154,6 +161,11 @@ class MooncakeBaseConnector(KVConnectorBase_V1, SupportsHMA):
     def on_new_request(self, request: "Request") -> None:
         assert self.connector_scheduler is not None
         if self._local_decode_benchmark:
+            if (self._hy4_pki_limit is not None
+                    and request.num_prompt_tokens + request.max_tokens + self._spec_guard > self._hy4_pki_limit):
+                from vllm.exceptions import VLLMValidationError
+
+                raise VLLMValidationError("Request exceeds the dedicated HY4 PKI Decode benchmark context limit.")
             # Replace routing before lease validation or proxy dispatch. The scheduler
             # mutates these fields, so never share them across requests in a batch.
             request.kv_transfer_params = {

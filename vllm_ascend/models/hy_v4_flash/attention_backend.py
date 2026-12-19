@@ -1287,9 +1287,18 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
             num_queries,
             layer.indexer.ratio,
         )
+    from vllm_ascend.ops.hy4_keypool import prepare_decode_pki, select_decode_pki, supports_decode_pki
+
+    flash_pki = (
+        use_paged_pool and use_c8_pages and layer.use_pd_decode
+        and layer.ops is triton_ops and layer.decode_index_pages is not None
+        and supports_decode_pki(layer, index_query, logical, layer.decode_index_pages,
+                                page_scales, meta.block_table, layer.max_model_len // layer.indexer.ratio)
+    )
     batched_selected = None
-    # Keep paged selection within request counts with validated model accuracy.
-    if use_paged_pool and layer.use_pd_decode and layer.ops is triton_ops and batch_size in (2, 4, 8):
+    # The FlashInfer paged operator supports general request counts; preserve
+    # the previously validated CANN batch set for other paths.
+    if use_paged_pool and layer.use_pd_decode and layer.ops is triton_ops and (flash_pki or batch_size in (2, 4, 8)):
         from vllm_ascend.ops.triton.hy_v4_flash.select_indexpool import prepare_paged_indexpool_selection, select_pages
 
         logger.info_once("HYV4 Flash batches Decode IndexPool selection across requests.")
@@ -1314,6 +1323,22 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
             parts = []
             for requests in tiles:
                 slots = slice(requests.start * num_queries, requests.stop * num_queries)
+                if flash_pki:
+                    state_key = ("flashinfer_decode_pki", requests.start, requests.stop,
+                                 max_groups, layer.decode_index_pages.shape[1],
+                                 layer.indexer.num_heads, ratio, budget,
+                                 layer.flashinfer_pki_decode_context_limit)
+                    state = geometry.get(state_key)
+                    if state is None:
+                        state = prepare_decode_pki(logical[requests], meta.block_table[requests],
+                                                   layer.decode_index_pages.shape[1], max_groups,
+                                                   layer.flashinfer_pki_decode_context_limit,
+                                                   layer.indexer.num_heads, ratio, budget)
+                        geometry[state_key] = state
+                    parts.append(select_decode_pki(index_query[slots], index_weight[slots],
+                                                   layer.decode_index_pages, page_scales,
+                                                   logical[requests], state, ratio, budget))
+                    continue
                 options = {}
                 if use_c8_pages:
                     state_key = (
@@ -1354,7 +1379,9 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
                     )
                 )
             batched_selected = parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
-            if use_c8_pages:
+            if flash_pki:
+                logger.info_once("HYV4 Flash uses paged FlashInfer PKI for Decode.")
+            elif use_c8_pages:
                 logger.info_once("HYV4 Flash uses paged C8 LightningIndexerV2 for Decode.")
             else:
                 logger.info_once("HYV4 Flash uses paged CANN LightningIndexerV2 for Decode verification.")

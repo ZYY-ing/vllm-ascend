@@ -363,13 +363,15 @@ class FlashIndexPool(nn.Module):
             return raw.new_empty((0, INDEX_DIM), dtype=torch.float32)
         decode_pool = is_decode_batch(get_flash_attention_metadata(self.metadata_layer_name))
         if decode_pool:
-            pooled = pool_norm_ops.pool_norm(
-                raw,
-                self.key_projection.weight,
-                self.intra_group_ape,
-                self.key_norm.weight,
-                self.eps,
-            )
+            from vllm_ascend.ops.hy4_keypool import pool_decode_groups
+
+            pooled = pool_decode_groups(raw, self.key_projection.weight, self.intra_group_ape,
+                                        self.key_norm.weight, self.eps)
+            if pooled is None:
+                pooled = pool_norm_ops.pool_norm(
+                    raw, self.key_projection.weight, self.intra_group_ape,
+                    self.key_norm.weight, self.eps,
+                )
         else:
             value_weight, gate_weight = self.key_projection.weight.split(INDEX_DIM, dim=0)
         normalization = None
@@ -770,6 +772,9 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
         self.use_pd_decode = is_decode_consumer(vllm_config)
         self.native_decode_attention = not reuse_target and uses_decode_fusions(vllm_config)
         self.decode_data_fusions = self.native_decode_attention and HAS_TRITON
+        from vllm_ascend.ops.hy4_keypool import decode_pki_context_limit
+
+        self.flashinfer_pki_decode_context_limit = decode_pki_context_limit(vllm_config)
         self.decode_index_pages = None
         self.decode_index_scales = None
         self.ops = cast(Any, triton_ops.PrefillAttentionOps if self.use_cann_prefill else triton_ops)
