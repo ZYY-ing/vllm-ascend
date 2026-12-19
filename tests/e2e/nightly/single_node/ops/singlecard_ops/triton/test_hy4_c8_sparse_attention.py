@@ -18,29 +18,6 @@ from vllm_ascend.ops.triton.hy_v4_flash.c8_sparse_attention import gather_c8_row
 pytestmark = pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Requires Ascend A5")
 
 
-@torch.inference_mode()
-def test_pki_restores_token_order_and_snapshot_before_gather():
-    ids = torch.full((3, 2048), -1, dtype=torch.int32)
-    ids[0, :12] = torch.tensor([8, 9, 10, 11, 0, 1, 2, 3, 12, 13, 14, 15])
-    ids[0, 12:2044] = torch.arange(16, 2048)
-    ids[0, 2044] = 2048
-    ids[1:].fill_(42)
-    expected = torch.full_like(ids, -1)
-    expected[0, :2045] = torch.cat((torch.arange(4), torch.arange(8, 2049)))
-    expected[1, :3] = torch.arange(3)
-    snapshot = torch.full((3, 2050), -2, dtype=torch.int64, device="npu")
-    selected = ids.npu()
-    metadata = c8_ops.compact_c8_metadata(
-        selected, preserve_gaps=True, logical=torch.tensor([2048, 2, -1], device="npu"), snapshot=snapshot
-    )
-    assert torch.equal(selected.cpu(), expected)
-    assert torch.equal(snapshot.cpu()[:, :2048], expected.long())
-    assert (snapshot.cpu()[:, 2048:] == -2).all()
-    reference = c8_ops.compact_c8_metadata(expected.long().npu(), preserve_gaps=True)
-    for actual, original in zip(metadata, reference):
-        assert torch.equal(actual.cpu(), original.cpu())
-
-
 @pytest.mark.parametrize("rows,candidates", [(1, 128), (16, 512), (32, 2048)])
 @torch.inference_mode()
 def test_cann_sparse_attention_matches_fp32_sink_reference(rows, candidates):

@@ -75,12 +75,10 @@ def supports_prefill_pki(query, rows, visible, pool_rows, *, tp_shard, ratio, bu
         pki_enabled()
         and is_950()
         and not tp_shard
-        and ratio == 4
-        and budget == 511
+        and (ratio, budget) == (4, 511)
         and query.shape[-2:] == (16, 128)
-        and 1 <= rows <= 8192
-        and rows <= visible
-        and 0 <= visible // ratio <= min(65536, pool_rows)
+        and 1 <= rows <= min(8192, visible)
+        and visible // ratio <= min(65536, pool_rows)
         and _supports_pki_schedule(query.device, rows, visible // ratio)
     )
 
@@ -128,18 +126,16 @@ def supports_decode_keypool(raw, projection, ape, gamma):
     return bool(kernels) and all(k.graph_capability == GraphCapability.CAPTURE_SAFE for k in kernels)
 
 
-def supports_decode_pki(query, visible, pages, table, max_groups, ratio, budget):
+def supports_decode_pki(query, pages, table, max_groups, ratio):
+    """Check PKI constraints after the batched C8 path has established a 2048-token budget."""
     return (
         pki_enabled()
-        and visible.shape[0] in (2, 4, 8)
-        and visible.shape[1] in (1, 6)
+        and is_950()
+        and ratio == 4
         and query.shape[-2:] == (16, 128)
-        and (ratio, budget) == (4, 511)
-        and pages.dtype == torch.float8_e4m3fn
         and pages.shape[1] in (16, 128)
         and table.dtype == torch.int32
         and table.shape[1] <= 4096
         and max_groups <= 65536
-        and is_950()
-        and _supports_pki_schedule(query.device, visible.numel(), max_groups)
+        and _supports_pki_schedule(query.device, query.shape[0], max_groups)
     )

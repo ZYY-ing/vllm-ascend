@@ -1316,10 +1316,7 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
                 batch_sparse
                 and use_c8_pages
                 and getattr(layer, "decode_data_fusions", False)
-                and index_weight.dtype == torch.float32
-                and supports_decode_pki(
-                    index_query, logical, layer.decode_index_pages, meta.block_table, max_groups, ratio, budget
-                )
+                and supports_decode_pki(index_query, layer.decode_index_pages, meta.block_table, max_groups, ratio)
             )
             parts = []
             for requests in tiles:
