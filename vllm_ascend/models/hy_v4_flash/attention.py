@@ -1441,6 +1441,7 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
             and query.device == cache.device == table.device == selected.device == sink.device
         ):
             return None
+        logger.info_once("HY4 QSFA Key 4 active, physical page=%d, table columns=%d", block_size, table.shape[1])
         # select_pages already encoded causal visibility and padding in the IDs. Passing
         # sequence lengths as compact lengths would incorrectly discard live slots after holes.
         context = torch.ops._C_ascend.npu_hy4_kv_quant_sparse_flash_attention(
