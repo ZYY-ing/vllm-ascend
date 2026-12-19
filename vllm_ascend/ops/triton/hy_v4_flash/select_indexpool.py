@@ -27,10 +27,29 @@ def prepare_paged_indexpool_selection(
     ratio=RATIO,
     budget=BUDGET,
     fuse_postprocess=False,
+    use_pki=False,
 ):
     from cann_ops_transformer import ops
 
     batch, queries = visible.shape
+    if use_pki:
+        from flashinfer.hy import pool_key_indexer_metadata
+
+        lengths, residual = paged_indexer_lengths(visible, token_counts=True)
+        metadata = pool_key_indexer_metadata(
+            num_heads,
+            (budget + 1) * ratio,
+            ratio,
+            residual,
+            seqused_k=lengths,
+            max_seqlen_q=queries,
+            max_seqlen_k=max_groups,
+            layout_q="BSND",
+            layout_k="PA_BBND",
+            backend="ascendc",
+        )
+        return lengths, residual, metadata
+
     # CANN aligns Q to the right edge of the captured query window. A trailing
     # padded query still occupies a slot in that window.
     if fuse_postprocess:
@@ -73,6 +92,7 @@ def select_pages(
     ratio=RATIO,
     budget=BUDGET,
     fuse_postprocess=False,
+    use_pki=False,
 ):
     """Score rank-local physical pages using the consumer's logical block table.
 
@@ -94,6 +114,7 @@ def select_pages(
             ratio=ratio,
             budget=budget,
             fuse_postprocess=fuse_postprocess,
+            use_pki=use_pki,
         )
     lengths, residual, metadata = selection_state
     args = dict(
@@ -111,11 +132,30 @@ def select_pages(
     weights = weights.reshape(batch, queries, num_heads)
     if scales is not None:
         encoded, query_scales = pack_c8_queries(query)
+        encoded = encoded.reshape(batch, queries, num_heads, head_dim)
+        query_scales = query_scales.reshape(batch, queries, num_heads)
+        if use_pki:
+            from flashinfer.hy import pool_key_indexer
+
+            # PKI expands the selected groups and includes the visible tail.
+            indices, _ = pool_key_indexer(
+                encoded,
+                pages,
+                weights,
+                query_scales,
+                scales,
+                (budget + 1) * ratio,
+                ratio,
+                metadata,
+                block_table=args["block_table"],
+                backend="ascendc",
+            )
+            return indices
         groups, _ = ops.quant_lightning_indexer(
-            encoded.reshape(batch, queries, num_heads, head_dim),
+            encoded,
             pages,
             weights,
-            query_scales.reshape(batch, queries, num_heads),
+            query_scales,
             scales,
             budget,
             1,
@@ -323,6 +363,7 @@ def _paged_indexer_lengths(
     COLUMN_STRIDE: tl.constexpr,
     RATIO: tl.constexpr,
     LOG2_RATIO: tl.constexpr,
+    TOKEN_COUNTS: tl.constexpr,
     MIN_USED: tl.constexpr,
     BLOCK: tl.constexpr,
     QUERY_BLOCK: tl.constexpr,
@@ -337,6 +378,9 @@ def _paged_indexer_lengths(
     # CANN aligns all captured query slots, including trailing padding.
     right = tl.where((column[None, :] < QUERIES) & (position >= 0), position + QUERIES - 1 - column[None, :], 0)
     position = tl.max(right, axis=1)
+    if TOKEN_COUNTS:
+        # PKI takes token counts, not the last position. Graph padding needs a legal right edge.
+        position = tl.maximum(position + 1, QUERIES)
     # Preserve conversion to int32 before the used-length clamp.
     used = (position >> LOG2_RATIO).to(tl.int32)
     tl.store(lengths + row, tl.maximum(used, MIN_USED), row < BATCH)
@@ -398,7 +442,7 @@ def _expand_paged_indexer_groups(
     tl.store(output + row * WIDTH + lane, value, lane < WIDTH)
 
 
-def paged_indexer_lengths(visible):
+def paged_indexer_lengths(visible, *, token_counts=False):
     batch, queries = visible.shape
     lengths = torch.empty((batch,), dtype=torch.int32, device=visible.device)
     residual = torch.empty_like(lengths)
@@ -413,7 +457,8 @@ def paged_indexer_lengths(visible):
         *visible.stride(),
         RATIO,
         RATIO.bit_length() - 1,
-        BUDGET + 1,
+        token_counts,
+        0 if token_counts else BUDGET + 1,
         block,
         triton.next_power_of_2(queries),
         num_warps=1,
