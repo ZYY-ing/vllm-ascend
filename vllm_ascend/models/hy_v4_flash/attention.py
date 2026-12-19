@@ -363,13 +363,15 @@ class FlashIndexPool(nn.Module):
             return raw.new_empty((0, INDEX_DIM), dtype=torch.float32)
         decode_pool = is_decode_batch(get_flash_attention_metadata(self.metadata_layer_name))
         if decode_pool:
-            pooled = pool_norm_ops.pool_norm(
-                raw,
-                self.key_projection.weight,
-                self.intra_group_ape,
-                self.key_norm.weight,
-                self.eps,
-            )
+            from vllm_ascend.ops.hy4_keypool import pool_decode_groups
+
+            pooled = pool_decode_groups(raw, self.key_projection.weight, self.intra_group_ape,
+                                        self.key_norm.weight, self.eps)
+            if pooled is None:
+                pooled = pool_norm_ops.pool_norm(
+                    raw, self.key_projection.weight, self.intra_group_ape,
+                    self.key_norm.weight, self.eps,
+                )
         else:
             value_weight, gate_weight = self.key_projection.weight.split(INDEX_DIM, dim=0)
         normalization = None
@@ -770,6 +772,9 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
         self.use_pd_decode = is_decode_consumer(vllm_config)
         self.native_decode_attention = not reuse_target and uses_decode_fusions(vllm_config)
         self.decode_data_fusions = self.native_decode_attention and HAS_TRITON
+        from vllm_ascend.ops.hy4_keypool import decode_pki_context_limit
+
+        self.flashinfer_pki_decode_context_limit = decode_pki_context_limit(vllm_config)
         self.decode_index_pages = None
         self.decode_index_scales = None
         self.ops = cast(Any, triton_ops.PrefillAttentionOps if self.use_cann_prefill else triton_ops)
@@ -1405,6 +1410,55 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
 
                 write_packed(self, meta, kv)
         return keys
+
+    def attend_paged_c8(self, query, cache, table, block_size, selected, seq_lens):
+        """Read 656-byte records directly from IndexPool pages or defer to compact attention."""
+        if not (
+            self.use_pd_decode and self.native_decode_attention and self.use_fp8_cache and self.indexer is not None
+        ):
+            return None
+        sink = self.learnable_sink_param
+        if selected.ndim != 3 or not (64 <= block_size <= 4096 and block_size % 64 == 0) or not is_950():
+            return None
+        batch, slots, width = selected.shape
+        if not (
+            slots in (1, 6)
+            and 0 < batch * slots <= 768
+            and width == 2048
+            and query.shape == (batch * slots, 32, 576)
+            and query.dtype == torch.bfloat16
+            and query.device.type == "npu"
+            and cache.ndim == 2
+            and cache.shape[1] == 1000
+            and cache.shape[0] % block_size == 0
+            and 0 < cache.shape[0] <= 2**31 - 1
+            and cache.dtype == torch.uint8
+            and cache.is_contiguous()
+            and selected.dtype in (torch.int32, torch.int64)
+            and table.ndim == 2
+            and table.shape[0] == batch
+            and 0 < table.shape[1] <= 8192
+            and table.dtype == torch.int32
+            and seq_lens.shape == (batch,)
+            and sink is not None
+            and sink.shape == (32,)
+            and sink.dtype == torch.float32
+            and query.device == cache.device == table.device == selected.device == sink.device
+        ):
+            return None
+        logger.info_once("HY4 QSFA Key 4 active, physical page=%d, table columns=%d", block_size, table.shape[1])
+        # select_pages already encoded causal visibility and padding in the IDs. Passing
+        # sequence lengths as compact lengths would incorrectly discard live slots after holes.
+        context = torch.ops._C_ascend.npu_hy4_kv_quant_sparse_flash_attention(
+            query.reshape(batch, slots, 32, 576),
+            cache.view(-1, block_size, 1, 1000),
+            selected.long().unsqueeze(2),
+            sink,
+            self.scale,
+            None,
+            table.contiguous(),
+        )
+        return context.view(batch * slots, 32, 512)
 
     def _gather_attention_rows(self, cache, block_table, block_size, positions, *, mask_padding=False):
         # Keep small reads fused, including shared sliding-window histories.
