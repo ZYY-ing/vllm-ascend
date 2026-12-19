@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import torch
-from vllm.triton_utils import tl, triton
+from vllm.triton_utils import HAS_TRITON, tl, triton
 
 from vllm_ascend.attention.utils import SFA_QSFA_TILE_SIZE
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
@@ -19,7 +19,9 @@ from vllm_ascend.ops.triton.hy_v4_flash.c8_layout import (
     dequantize_c8_rows,
 )
 from vllm_ascend.ops.triton.hy_v4_flash.mla_utils import c8_sparse_attention as c8_sparse_attention
+from vllm_ascend.ops.triton.triton_utils import _resolve_triton_ascend_op
 
+_sort = _resolve_triton_ascend_op("sort") if HAS_TRITON else None
 _MAX_COMPACT_CANDIDATES = 8192
 _QK_HEAD_TILE = 16
 _QK_CANDIDATE_TILE = 32
@@ -41,6 +43,9 @@ def _prepare_c8_candidates(
     COMPACT: tl.constexpr,
     BLOCK: tl.constexpr,
     PRESERVE_GAPS: tl.constexpr = False,
+    logical=None,
+    snapshot=None,
+    SNAPSHOT_STRIDE: tl.constexpr = 0,
 ):
     """Share visibility, stable packing and CANN lengths without extra launches.
 
@@ -70,6 +75,16 @@ def _prepare_c8_candidates(
             tl.store(packed + row * WIDTH + lane, -1, (lane < WIDTH) & (lane >= length))
     else:
         value = tl.load(source + row * ROW_STRIDE + lane * COLUMN_STRIDE, lane < WIDTH, -1)
+        if logical is not None:
+            # PKI returns unordered pools. Restore the baseline token order and
+            # padding in its fresh INT32 buffer before both Gather and DFly.
+            position = tl.load(logical + row)
+            ordered = _sort(tl.where(value >= 0, value.to(tl.float32), float("inf")), descending=False)
+            sparse = tl.where(ordered < float("inf"), ordered, -1).to(tl.int32)
+            value = tl.where(position < WIDTH, tl.where(lane <= position, lane, -1), sparse)
+            tl.store(source + row * ROW_STRIDE + lane * COLUMN_STRIDE, value, lane < WIDTH)
+            if snapshot is not None:
+                tl.store(snapshot + row * SNAPSHOT_STRIDE + lane, value, lane < WIDTH)
         live = value >= 0
         if COMPACT:
             live &= lane < WIDTH
@@ -98,9 +113,14 @@ def _empty_c8_metadata(rows, width, device):
     return lengths, torch.empty_like(lengths), torch.empty((rows, 1, 1, width), dtype=torch.int32, device=device)
 
 
-def compact_c8_metadata(selected, *, preserve_gaps=False):
-    """Prepare CANN lengths and indices for packed candidates."""
+def compact_c8_metadata(selected, *, preserve_gaps=False, logical=None, snapshot=None):
+    """Prepare CANN metadata. With logical positions, normalize fresh PKI IDs in place."""
     rows, width = selected.shape
+    if logical is not None:
+        assert width == 2048 and logical.shape == (rows,) and logical.is_contiguous()
+        assert snapshot is None or (
+            snapshot.shape[0] >= rows and snapshot.shape[1] >= width and snapshot.stride(1) == 1
+        )
     metadata = _empty_c8_metadata(rows, width, selected.device)
     _prepare_c8_candidates[(rows,)](
         selected,
@@ -114,6 +134,9 @@ def compact_c8_metadata(selected, *, preserve_gaps=False):
         False,
         triton.next_power_of_2(width),
         PRESERVE_GAPS=preserve_gaps,
+        logical=logical,
+        snapshot=snapshot,
+        SNAPSHOT_STRIDE=0 if snapshot is None else snapshot.stride(0),
         num_warps=4,
     )
     return metadata
