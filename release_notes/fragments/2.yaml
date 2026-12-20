@@ -1,0 +1,7 @@
+pr: 2
+entries:
+  - category: config
+    text: >-
+      HY4-Flash now honors an explicit `--block-size 512` when prefix caching
+      or chunked prefill is enabled. Previously, these settings reset the
+      block size to 128. Omitting the flag keeps the existing behavior.

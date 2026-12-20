@@ -1817,7 +1817,13 @@ def refresh_block_size(vllm_config):
         # logic rather than the generic platform default.
         return
 
-    if cache_config.block_size != 128:
+    # HY4 Flash maps 512 tokens to 128 compressed indexer rows per page.
+    keep_hy4_page = (
+        model_config.hf_config.model_type in ("hy_v4_flash", "hy_v4_flash_vl")
+        and cache_config.block_size == 512
+        and cache_config.user_specified_block_size
+    )
+    if cache_config.block_size != 128 and not keep_hy4_page:
         if cache_config.enable_prefix_caching or scheduler_config.enable_chunked_prefill:
             logger.info("Block size is set to 128 if prefix cache or chunked prefill is enabled.")
             cache_config.block_size = 128
