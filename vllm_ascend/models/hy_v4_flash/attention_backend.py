@@ -1297,8 +1297,8 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
         )
     use_pki = False
     batched_selected = None
-    # Keep paged selection within request counts with validated model accuracy.
-    if use_paged_pool and layer.use_pd_decode and layer.ops is triton_ops and batch_size in (2, 4, 8):
+    # Keep partial Decode batches on the paged path as requests finish and new ones arrive.
+    if use_paged_pool and layer.use_pd_decode and layer.ops is triton_ops and 1 <= batch_size <= 8:
         from vllm_ascend.ops.triton.hy_v4_flash.select_indexpool import prepare_paged_indexpool_selection, select_pages
 
         logger.info_once("HYV4 Flash batches Decode IndexPool selection across requests.")
