@@ -119,7 +119,7 @@ def _empty_c8_metadata(rows, width, device):
 
 
 def paged_c8_indices(selected, logical, snapshot):
-    """Write ordered PKI IDs directly to QSFA's INT64 input, sharing DFly storage when possible."""
+    """Cast PKI token IDs for paged QSFA, sharing DFly storage when possible."""
     flat = selected.flatten(0, 1)
     rows, width = flat.shape
     if (
@@ -133,6 +133,8 @@ def paged_c8_indices(selected, logical, snapshot):
         snapshot = None
     else:
         indices = torch.empty((rows, width), dtype=torch.int64, device=selected.device)
+    if snapshot is None:
+        return indices.copy_(flat).view_as(selected)
     _prepare_c8_rows(flat, logical.view(-1), snapshot, indices, (None, None, None), False)
     return indices.view_as(selected)
 
