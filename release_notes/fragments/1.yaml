@@ -8,3 +8,8 @@ entries:
       Eligible sparse Decode batches read paged C8 KV directly in HY4 QSFA
       with either indexer. Rebuild the Ascend extension and custom operators
       together to enable the new block table argument.
+  - category: config
+    text: >-
+      HY4-Flash now honors an explicit `--block-size 512` when prefix caching
+      or chunked prefill is enabled. Previously, these settings reset the
+      block size to 128. Omitting the flag keeps the existing behavior.
