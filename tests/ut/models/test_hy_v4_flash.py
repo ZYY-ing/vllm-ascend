@@ -1101,11 +1101,12 @@ def _decode_index_layer(cache, *, c8: bool):
     return layer
 
 
-def test_graph_admission_refreshes_fp8_history_before_tail_and_pki(monkeypatch):
+@pytest.mark.parametrize("queries", [6, 8])
+def test_graph_admission_refreshes_fp8_history_before_tail_and_pki(monkeypatch, queries):
     """Check admission flags and production dispatch; A5 tests cover numerical refresh."""
     from vllm_ascend.ops.triton.hy_v4_flash import indexpool_cache, select_indexpool
 
-    batch, queries, block = 16, 6, 64
+    batch, block = 16, 64
     rows = torch.zeros(batch * queries, 1)
     query = torch.zeros(batch * queries, 32, 576)
     cache = torch.zeros(batch, 1, block, 1000, dtype=torch.uint8)

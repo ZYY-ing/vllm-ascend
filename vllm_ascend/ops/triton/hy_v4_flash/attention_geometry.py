@@ -24,8 +24,9 @@ MAX_FUSED_INDEXPOOL_ROWS = 8192
 # One anchor plus up to seven proposals.
 BATCH_VERIFY_MAX_QUERIES = 8
 
-# Keep the measured 950DT TP8 fast paths restricted to their original width.
-BATCH_VERIFY_FAST_QUERIES = 6
+# Shared SWA reads retain the six-position layout. Compact C8 also handles DFly 7.
+BATCH_VERIFY_FIXED_QUERIES = 6
+BATCH_VERIFY_COMPACT_QUERIES = (BATCH_VERIFY_FIXED_QUERIES, 8)
 
 BATCH_VERIFY_SWA_SHAPE = (8, 512)
 

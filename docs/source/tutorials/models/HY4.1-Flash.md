@@ -18,6 +18,8 @@ DFly 5 uses the checkpoint's embedded five-layer Fuse012 draft model with anchor
 
 To opt into seven proposals on Decode, set `--speculative-config '{"method":"dfly","num_speculative_tokens":7}'`. Fuse012 requires both `dfly_block_size` and `dfly_logit_correction_num_slots` to be at least 7. The target verifies eight positions including the anchor. The reference deployment uses five proposals.
 
+For seven proposals, rebuild the Ascend custom operators from the same revision before enabling direct paged C8 attention. The HY4 sparse attention tiling check must accept eight query positions. The direct path supports up to 96 requests at this width (768 positions total).
+
 The following table summarizes the deployment configuration. In the 4P8D configuration, MindIE Motor routes requests to four Prefill ranks and eight Decode ranks across two hosts.
 
 | Feature | 4P8D Prefill | 4P8D Decode |
