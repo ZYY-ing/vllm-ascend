@@ -688,7 +688,7 @@ def test_sparse_verification_preserves_indexpool_accuracy_boundary(
     assert torch.equal(out, rows)
 
 
-@pytest.mark.parametrize("num_queries", [1, 6])
+@pytest.mark.parametrize("num_queries", [1, 6, 8])
 @pytest.mark.parametrize("position_ndim", [1, 2])
 def test_batched_indexpool_encoding_preserves_scalar_page_write_order(monkeypatch, num_queries, position_ndim):
     ratio, block_size = 4, 8

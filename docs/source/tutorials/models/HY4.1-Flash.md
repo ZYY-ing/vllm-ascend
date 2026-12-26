@@ -16,6 +16,8 @@ The deployment configuration targets 950DT products. The examples in Section 5 u
 
 DFly 5 uses the checkpoint's embedded five-layer Fuse012 draft model with anchor-based sampling and logit correction to propose up to five tokens per decode step. Set `--speculative-config '{"method":"dfly","num_speculative_tokens":5}'` on the Decode service. The Prefill service does not run DFly.
 
+To opt into seven proposals on Decode, set `--speculative-config '{"method":"dfly","num_speculative_tokens":7}'`. Fuse012 requires both `dfly_block_size` and `dfly_logit_correction_num_slots` to be at least 7. The target verifies eight positions including the anchor. The reference deployment uses five proposals.
+
 The following table summarizes the deployment configuration. In the 4P8D configuration, MindIE Motor routes requests to four Prefill ranks and eight Decode ranks across two hosts.
 
 | Feature | 4P8D Prefill | 4P8D Decode |
